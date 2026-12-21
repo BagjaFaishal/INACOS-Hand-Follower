@@ -1,0 +1,14 @@
+﻿.venv/
+venv/
+__pycache__/
+*.pyc
+build/
+managed_components/
+sdkconfig.old
+.vscode/
+.env
+.env.*
+secrets.h
+*.log
+Thumbs.db
+Desktop.ini
