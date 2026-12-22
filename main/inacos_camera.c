@@ -32,6 +32,8 @@
 #include <stdlib.h>
 #include "nvs_flash.h"
 #include "sdkconfig.h"
+#include "mqtt_client.h"
+#include "cJSON.h"
 
 #define STREAM_MODE       1
 #define TCP_PORT          5001
@@ -571,9 +573,139 @@ static void tcp_server(void *arg)
     }
 }
 
+/* MQTT test-only receiver: NEVER drives a motor or GPIO. */
+#define MQTT_BROKER_URI "mqtt://192.168.4.2:1883"
+#define MQTT_CONTROL_TOPIC "inacos/test/control/movement"
+#define MQTT_FRESH_US 500000LL
+typedef struct {
+    int left, right;
+    char command[8];
+    int64_t received_us;
+} motion_test_t;
+
+static portMUX_TYPE motion_mux = portMUX_INITIALIZER_UNLOCKED;
+static motion_test_t motion_test = {0, 0, "STOP", 0};
+
+static void motion_reset(void)
+{
+    const motion_test_t stop = {0, 0, "STOP", 0};
+    portENTER_CRITICAL(&motion_mux);
+    motion_test = stop;
+    portEXIT_CRITICAL(&motion_mux);
+}
+
+static void mqtt_test_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    (void)base;
+    esp_mqtt_event_handle_t event = data;
+    if (id == MQTT_EVENT_CONNECTED) {
+        motion_reset();
+        esp_mqtt_client_subscribe(event->client, MQTT_CONTROL_TOPIC, 0);
+        ESP_LOGI(TAG, "MQTT connected; subscribing to %s", MQTT_CONTROL_TOPIC);
+    } else if (id == MQTT_EVENT_DISCONNECTED || id == MQTT_EVENT_ERROR) {
+        motion_reset();
+        ESP_LOGW(TAG, "MQTT unavailable; simulated STOP");
+    } else if (id == MQTT_EVENT_DATA) {
+        if (event->topic_len != sizeof(MQTT_CONTROL_TOPIC)-1 ||
+            memcmp(event->topic, MQTT_CONTROL_TOPIC, sizeof(MQTT_CONTROL_TOPIC)-1) != 0 ||
+            event->retain || event->current_data_offset != 0 ||
+            event->total_data_len != event->data_len ||
+            event->data_len <= 0 || event->data_len >= 256) {
+            motion_reset();
+            return;
+        }
+        char payload[256];
+        memcpy(payload, event->data, event->data_len);
+        payload[event->data_len] = '\0';
+        cJSON *root = cJSON_ParseWithOpts(payload, NULL, true);
+        if (!cJSON_IsObject(root)) {
+            cJSON_Delete(root);
+            motion_reset();
+            return;
+        }
+        const cJSON *mode = cJSON_GetObjectItemCaseSensitive(root, "mode");
+        const cJSON *cmd = cJSON_GetObjectItemCaseSensitive(root, "command");
+        const cJSON *l = cJSON_GetObjectItemCaseSensitive(root, "left_speed");
+        const cJSON *r = cJSON_GetObjectItemCaseSensitive(root, "right_speed");
+        const cJSON *armed = cJSON_GetObjectItemCaseSensitive(root, "armed");
+        if (cJSON_IsString(mode) && strcmp(mode->valuestring, "simulation") == 0 &&
+            cJSON_IsString(cmd) && cJSON_IsTrue(armed) &&
+            cJSON_IsNumber(l) && cJSON_IsNumber(r) &&
+            l->valuedouble >= 0 && l->valuedouble <= 100 &&
+            r->valuedouble >= 0 && r->valuedouble <= 100 &&
+            (strcmp(cmd->valuestring, "LEFT") == 0 ||
+             strcmp(cmd->valuestring, "RIGHT") == 0 ||
+             strcmp(cmd->valuestring, "FORWARD") == 0)) {
+            motion_test_t next = { .left = l->valueint, .right = r->valueint,
+                                   .received_us = esp_timer_get_time() };
+            snprintf(next.command, sizeof(next.command), "%s", cmd->valuestring);
+            portENTER_CRITICAL(&motion_mux);
+            motion_test = next;
+            portEXIT_CRITICAL(&motion_mux);
+        } else {
+            motion_reset();
+        }
+        cJSON_Delete(root);
+    }
+}
+
+static void motion_monitor(void *arg)
+{
+    (void)arg;
+    motion_test_t previous = {-1, -1, "", 0};
+    int64_t last_log = 0;
+    while (true) {
+        motion_test_t current;
+        portENTER_CRITICAL(&motion_mux);
+        current = motion_test;
+        portEXIT_CRITICAL(&motion_mux);
+        int64_t now = esp_timer_get_time();
+        if (current.received_us == 0 || now-current.received_us > MQTT_FRESH_US) {
+            current = (motion_test_t){0, 0, "STOP", 0};
+        }
+        if (strcmp(current.command, previous.command) != 0 ||
+            now-last_log >= 1000000LL ||
+            ((current.left != previous.left || current.right != previous.right) &&
+             now-last_log >= 200000LL)) {
+            printf("[MQTT SIM] %s | L=%d%% | R=%d%% | MOTOR DISABLED\n",
+                   current.command, current.left, current.right);
+            previous = current;
+            last_log = now;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+static void mqtt_test_start(void)
+{
+    if (xTaskCreate(motion_monitor, "motion_test", 4096, NULL, 3, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Unable to start simulated monitor");
+        return;
+    }
+    const esp_mqtt_client_config_t config = {
+        .broker.address.uri = MQTT_BROKER_URI,
+        .credentials.client_id = "inacos-esp32-test",
+        .session.keepalive = 10,
+        .network.reconnect_timeout_ms = 2000,
+    };
+    esp_mqtt_client_handle_t client = esp_mqtt_client_init(&config);
+    if (!client) {
+        ESP_LOGE(TAG, "MQTT init failed");
+        return;
+    }
+    esp_err_t err = esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID,
+                                                     mqtt_test_event, NULL);
+    if (err == ESP_OK) err = esp_mqtt_client_start(client);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "MQTT start failed: %s", esp_err_to_name(err));
+        esp_mqtt_client_destroy(client);
+    }
+}
+
 void app_main(void)
 {
-    printf("\nINACOS | ESP32-S3 + OV5640 | DIRECT TCP V2\n");
+    printf("\nINACOS | ESP32-S3 + OV5640 | DIRECT TCP + MQTT TEST\n");
     if (!esp_psram_is_initialized()) {
         ESP_LOGE(TAG, "PSRAM not initialized; check settings");
         return;
@@ -610,4 +742,5 @@ void app_main(void)
     if (xTaskCreatePinnedToCore(tcp_server, "tcp_server", 8192, NULL, 5, NULL, 0) != pdPASS) {
         ESP_LOGE(TAG, "Could not create TCP task; capture benchmark remains active");
     }
+    mqtt_test_start();
 }
